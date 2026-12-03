@@ -55,6 +55,7 @@ from functools import wraps
 from contextlib import contextmanager
 
 import requests
+import certifi
 import mysql.connector
 from mysql.connector.pooling import MySQLConnectionPool
 
@@ -231,6 +232,7 @@ DB_CONFIG = {
     # Valores configurables según la carga real y el plan de TiDB.
     "read_timeout": max(1, int(os.getenv("DB_READ_TIMEOUT", "20"))),
     "write_timeout": max(1, int(os.getenv("DB_WRITE_TIMEOUT", "20"))),
+    "ssl_ca": os.getenv("DB_SSL_CA") or certifi.where(),
     "ssl_disabled": False,
     "ssl_verify_cert": True,
     "ssl_verify_identity": True
@@ -2646,33 +2648,17 @@ def coordinador_crear_grupo():
     if interpretar(horario) is None:
         return error_json("Horario inválido. Ejemplo: Lun/Mié 07:00-09:00")
 
-    _, id_grupo = ejecutar(
-        """
-        INSERT INTO grupos (
-            id_materia,
-            id_profesor,
-            nombre_grupo,
-            horario,
-            aula,
-            cupo,
-            activo
-        )
-        VALUES (%s, %s, %s, %s, %s, %s, 1)
-        """,
-        (
-            id_materia,
-            id_profesor,
-            nombre,
-            horario,
-            aula,
-            cupo
-        )
-    )
-
-    auditar(
-        "CREAR_GRUPO",
-        f"Grupo {id_grupo}"
-    )
+    with db_cursor() as (conexion, cursor):
+        cursor.execute("""INSERT INTO grupos
+            (id_materia,id_profesor,nombre_grupo,horario,aula,cupo,activo)
+            VALUES (%s,%s,%s,%s,%s,%s,1)""",
+            (id_materia,id_profesor,nombre,horario,aula,cupo))
+        id_grupo = cursor.lastrowid
+        cursor.execute("""INSERT INTO auditoria_operaciones
+            (id_usuario,usuario,rol,accion,detalles,ip_origen) VALUES (%s,%s,%s,%s,%s,%s)""",
+            (g.usuario["id_usuario"],g.usuario["correo"],g.usuario["rol"],"CREAR_GRUPO",
+             json_safe({"id_grupo":id_grupo}),ip_cliente()))
+        conexion.commit()
 
     return jsonify({
         "mensaje": "Grupo creado",
