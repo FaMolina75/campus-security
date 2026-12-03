@@ -1,0 +1,25 @@
+<!doctype html>
+<html lang="es">
+<head>
+<meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="referrer" content="strict-origin-when-cross-origin">
+<title>Mi campus · SecurityCampus</title>
+<link rel="stylesheet" href="/assets/campus.css">
+<script src="/assets/campus.js" defer></script>
+</head>
+<body>
+<aside class="sidebar">
+<a class="brand" href="/academico.html"><span class="shield">SC</span><span>SecurityCampus<small>Portal académico</small></span></a>
+<div class="account"><strong id="nombre">Cargando sesión…</strong><span id="rol"></span></div>
+<nav id="nav" aria-label="Secciones del portal"></nav>
+<div class="sidefoot"><span id="sesion">Sesión protegida</span><button id="salir" class="ghost">Cerrar sesión</button></div>
+</aside>
+<main>
+<header class="topbar"><span>MI CAMPUS / <strong id="breadcrumb">Inicio</strong></span><span class="secure">● Acceso seguro</span></header>
+<div id="aviso" role="status" aria-live="polite" hidden></div>
+<div class="pagehead"><div><p class="eyebrow">SECURITYCAMPUS</p><h1 id="titulo">Tu información, en un solo lugar</h1><p id="subtitulo">Consultando tu cuenta…</p></div><button id="imprimir" class="secondary">Imprimir / guardar PDF</button></div>
+<section id="contenido" aria-busy="true"><p>Cargando información…</p></section>
+<footer>SecurityCampus · Los movimientos académicos conservan su historial.</footer>
+</main>
+<dialog id="dialogo"><form id="formDialogo"><div class="dialoghead"><h2 id="dialogoTitulo"></h2><button type="button" id="cancelar" class="ghost" aria-label="Cerrar">Cerrar</button></div><div id="campos"></div><p id="errorDialogo" role="alert"></p><div class="actions"><button type="submit" id="confirmar">Guardar</button></div></form></dialog>
+</body></html>

@@ -45,12 +45,17 @@ import hashlib
 import logging
 import ipaddress
 import threading
+import sys
+if __package__ in (None, ""):
+    sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+from backend.horarios import interpretar
 
 from datetime import datetime, timedelta, timezone
 from functools import wraps
 from contextlib import contextmanager
 
 import requests
+import certifi
 import mysql.connector
 from mysql.connector.pooling import MySQLConnectionPool
 
@@ -227,7 +232,10 @@ DB_CONFIG = {
     # Valores configurables según la carga real y el plan de TiDB.
     "read_timeout": max(1, int(os.getenv("DB_READ_TIMEOUT", "20"))),
     "write_timeout": max(1, int(os.getenv("DB_WRITE_TIMEOUT", "20"))),
-    "ssl_disabled": False
+    "ssl_ca": os.getenv("DB_SSL_CA") or certifi.where(),
+    "ssl_disabled": False,
+    "ssl_verify_cert": True,
+    "ssl_verify_identity": True
 }
 
 if os.getenv("DB_SSL_CA"):
@@ -298,7 +306,8 @@ def db_cursor(dictionary=True):
         conexion = conectar_db()
 
         cursor = conexion.cursor(
-            dictionary=dictionary
+            dictionary=dictionary,
+            buffered=True
         )
 
         yield conexion, cursor
@@ -314,6 +323,8 @@ def db_cursor(dictionary=True):
             cursor.close()
 
         if conexion is not None:
+            # Incluye salidas tempranas dentro del bloque con cambios parciales.
+            conexion.rollback()
             conexion.close()
 
 
@@ -453,7 +464,8 @@ def usuario_publico(usuario):
         "semestre_actual",
         "perfil_completo",
         "correo_verificado",
-        "bloqueado"
+        "bloqueado",
+        "cambio_obligatorio"
     ]
 
     return {
@@ -666,10 +678,13 @@ def cargar_usuario_sesion():
             s.id_sesion,
             s.ultima_actividad,
             s.fecha_expiracion,
-            u.*
+            u.*,
+            COALESCE(cc.cambio_obligatorio, 0) AS cambio_obligatorio,
+            cc.temporal_expira
         FROM sesiones_usuario s
                  JOIN usuarios u
                       ON u.id_usuario = s.id_usuario
+        LEFT JOIN credenciales_control cc ON cc.id_usuario = u.id_usuario
         WHERE s.token_hash = %s
           AND s.revocada = 0
             LIMIT 1
@@ -696,6 +711,8 @@ def cargar_usuario_sesion():
             or expirada
             or registro.get("bloqueado")
             or not registro.get("correo_verificado")
+            or (registro.get("cambio_obligatorio") and registro.get("temporal_expira")
+                and ahora >= registro["temporal_expira"])
     ):
         revocar_token(token)
         return None
@@ -742,6 +759,10 @@ def requiere_rol(*roles):
                 )
 
             g.usuario = usuario
+            if usuario.get("cambio_obligatorio") and request.path not in {
+                "/api/auth/me", "/api/campus/password"
+            }:
+                return jsonify(error="Debes cambiar tu contraseña temporal", cambio_obligatorio=True), 403
 
             return funcion(*args, **kwargs)
 
@@ -914,7 +935,7 @@ def health():
     return jsonify({
         "status": "ok",
         "service": "SecurityCampus",
-        "version": "2.0"
+        "version": "2.1-academico"
     })
 
 
@@ -999,7 +1020,7 @@ def registro_alumno():
     correo = normalizar_email(data.get("correo"))
     password = data.get("password")
     id_carrera = entero_positivo(data.get("id_carrera"))
-    if not 3 <= len(nombre) <= 120 or not validar_email(correo):
+    if not 3 <= len(nombre) <= 100 or not validar_email(correo) or len(correo) > 100:
         return error_json("Nombre o correo inválido")
     if not password_valida(password) or not id_carrera:
         return error_json("Contraseña o carrera inválida")
@@ -1034,6 +1055,7 @@ def registro_alumno():
 
 @app.post("/api/auth/login")
 @limiter.limit("10 per minute")
+@limiter.limit("10 per 15 minutes", key_func=lambda: sha256(normalizar_email(json_body().get("correo"))))
 def login():
     data = json_body()
     bloqueo_bot = rechazar_honeypot(data, "login")
@@ -1051,6 +1073,7 @@ def login():
     if (
             not validar_email(correo)
             or not isinstance(password, str)
+            or len(password) > 128
     ):
         return error_json(
             "Credenciales inválidas",
@@ -1084,10 +1107,9 @@ def login():
 
     usuario = consultar_uno(
         """
-        SELECT *
-        FROM usuarios
-        WHERE correo = %s
-            LIMIT 1
+        SELECT u.*, COALESCE(cc.cambio_obligatorio,0) AS cambio_obligatorio, cc.temporal_expira
+        FROM usuarios u LEFT JOIN credenciales_control cc ON cc.id_usuario=u.id_usuario
+        WHERE u.correo = %s LIMIT 1
         """,
         (correo,)
     )
@@ -1146,6 +1168,10 @@ def login():
             "Debes verificar tu correo institucional",
             403
         )
+
+    if (usuario.get("cambio_obligatorio") and usuario.get("temporal_expira")
+            and db_now() >= usuario["temporal_expira"]):
+        return error_json("La contraseña temporal expiró. Contacta al administrador.", 403)
 
     if usuario.get("rol") not in ROLES:
         return error_json(
@@ -1258,7 +1284,7 @@ def recuperar_solicitar():
         data.get("correo")
     )
 
-    if not validar_email(correo):
+    if not validar_email(correo) or len(correo) > 100:
         return error_json(
             "Correo inválido"
         )
@@ -1383,7 +1409,7 @@ def recuperar_cambiar():
         "nueva_password"
     )
 
-    if not validar_email(correo):
+    if not validar_email(correo) or len(correo) > 100:
         return error_json(
             "Solicitud inválida"
         )
@@ -1520,6 +1546,7 @@ def recuperar_cambiar():
             (usuario["id_usuario"],)
         )
 
+        cursor.execute("UPDATE credenciales_control SET cambio_obligatorio=0,temporal_expira=NULL WHERE id_usuario=%s", (usuario["id_usuario"],))
         conexion.commit()
 
     auditar(
@@ -1554,7 +1581,7 @@ def verificacion_solicitar():
     if bloqueo_bot is not None:
         return bloqueo_bot
     correo = normalizar_email(data.get("correo"))
-    if not validar_email(correo):
+    if not validar_email(correo) or len(correo) > 100:
         return error_json("Correo inválido")
     if not verificar_recaptcha(data.get("recaptcha_token")):
         return error_json("Verificación Google reCAPTCHA inválida", 403)
@@ -1741,10 +1768,10 @@ def admin_crear_usuario():
     if rol not in ROLES:
         return error_json("Rol inválido")
 
-    if not 3 <= len(nombre) <= 120:
+    if not 3 <= len(nombre) <= 100:
         return error_json("Nombre inválido")
 
-    if not validar_email(correo):
+    if not validar_email(correo) or len(correo) > 100:
         return error_json("Correo inválido")
 
     if rol != "admin" and not id_carrera:
@@ -1820,44 +1847,24 @@ def admin_crear_usuario():
 @requiere_rol("admin")
 def admin_bloquear_usuario(id_usuario):
     if id_usuario == g.usuario["id_usuario"]:
-        return error_json(
-            "No puedes bloquear tu propia cuenta"
-        )
-
-    afectados, _ = ejecutar(
-        """
-        UPDATE usuarios
-        SET bloqueado = NOT bloqueado
-        WHERE id_usuario = %s
-        """,
-        (id_usuario,)
-    )
-
-    if not afectados:
-        return error_json(
-            "Usuario no encontrado",
-            404
-        )
-
-    ejecutar(
-        """
-        UPDATE sesiones_usuario
-        SET revocada = 1,
-            fecha_revocacion = UTC_TIMESTAMP()
-        WHERE id_usuario = %s
-          AND revocada = 0
-        """,
-        (id_usuario,)
-    )
-
-    auditar(
-        "CAMBIAR_BLOQUEO",
-        f"Usuario {id_usuario}"
-    )
-
-    return jsonify({
-        "mensaje": "Estado actualizado"
-    })
+        return error_json("No puedes bloquear tu propia cuenta")
+    motivo = str(json_body().get("motivo") or "Cambio desde panel de administración").strip()
+    if not 5 <= len(motivo) <= 500:
+        return error_json("Motivo inválido")
+    with db_cursor() as (conexion, cursor):
+        cursor.execute("SELECT bloqueado FROM usuarios WHERE id_usuario=%s FOR UPDATE", (id_usuario,))
+        usuario = cursor.fetchone()
+        if not usuario:
+            return error_json("Usuario no encontrado", 404)
+        nuevo = not usuario["bloqueado"]
+        cursor.execute("UPDATE usuarios SET bloqueado=%s WHERE id_usuario=%s", (nuevo, id_usuario))
+        cursor.execute("UPDATE sesiones_usuario SET revocada=1,fecha_revocacion=UTC_TIMESTAMP() WHERE id_usuario=%s", (id_usuario,))
+        cursor.execute("""INSERT INTO auditoria_operaciones
+            (id_usuario,usuario,rol,accion,detalles,ip_origen) VALUES (%s,%s,%s,%s,%s,%s)""",
+            (g.usuario["id_usuario"], g.usuario["correo"], "admin", "CAMBIAR_BLOQUEO",
+             json_safe({"id_usuario":id_usuario,"bloqueado":nuevo,"motivo":motivo}), ip_cliente()))
+        conexion.commit()
+    return jsonify(mensaje="Cuenta bloqueada" if nuevo else "Cuenta desbloqueada")
 
 
 @app.get("/api/admin/carreras")
@@ -2328,7 +2335,7 @@ def alumno_actualizar_perfil():
             "El teléfono debe tener 10 dígitos"
         )
 
-    if not 10 <= len(direccion) <= 300:
+    if not 10 <= len(direccion) <= 255:
         return error_json(
             "Dirección inválida"
         )
@@ -2363,75 +2370,7 @@ def alumno_actualizar_perfil():
 @app.put("/api/alumno/password")
 @requiere_rol("alumno")
 def alumno_password():
-    data = json_body()
-
-    actual = data.get(
-        "password_actual"
-    )
-
-    nueva = data.get(
-        "password_nueva"
-    )
-
-    if not password_valida(nueva):
-        return error_json(
-            "La nueva contraseña debe tener entre 12 y 128 caracteres"
-        )
-
-    usuario = consultar_uno(
-        """
-        SELECT password
-        FROM usuarios
-        WHERE id_usuario = %s
-        """,
-        (g.usuario["id_usuario"],)
-    )
-
-    if not check_password_hash(
-            usuario["password"],
-            actual or ""
-    ):
-        return error_json(
-            "Contraseña actual incorrecta",
-            403
-        )
-
-    ejecutar(
-        """
-        UPDATE usuarios
-        SET password = %s
-        WHERE id_usuario = %s
-        """,
-        (
-            generate_password_hash(
-                nueva,
-                method="scrypt"
-            ),
-            g.usuario["id_usuario"]
-        )
-    )
-
-    ejecutar(
-        """
-        UPDATE sesiones_usuario
-        SET revocada = 1,
-            fecha_revocacion = UTC_TIMESTAMP()
-        WHERE id_usuario = %s
-        """,
-        (g.usuario["id_usuario"],)
-    )
-
-    auditar(
-        "CAMBIO_PASSWORD",
-        "Cambio voluntario de contraseña"
-    )
-
-    return jsonify({
-        "mensaje": (
-            "Contraseña actualizada. "
-            "Inicia sesión nuevamente."
-        )
-    })
+    return app.view_functions["cambiar_password"]()
 
 
 @app.get("/api/alumno/progreso")
@@ -2704,33 +2643,22 @@ def coordinador_crear_grupo():
             403
         )
 
-    _, id_grupo = ejecutar(
-        """
-        INSERT INTO grupos (
-            id_materia,
-            id_profesor,
-            nombre_grupo,
-            horario,
-            aula,
-            cupo,
-            activo
-        )
-        VALUES (%s, %s, %s, %s, %s, %s, 1)
-        """,
-        (
-            id_materia,
-            id_profesor,
-            nombre,
-            horario,
-            aula,
-            cupo
-        )
-    )
+    if len(nombre) > 50 or len(horario) > 150 or len(aula) > 50 or cupo > 500:
+        return error_json("Datos del grupo fuera de rango")
+    if interpretar(horario) is None:
+        return error_json("Horario inválido. Ejemplo: Lun/Mié 07:00-09:00")
 
-    auditar(
-        "CREAR_GRUPO",
-        f"Grupo {id_grupo}"
-    )
+    with db_cursor() as (conexion, cursor):
+        cursor.execute("""INSERT INTO grupos
+            (id_materia,id_profesor,nombre_grupo,horario,aula,cupo,activo)
+            VALUES (%s,%s,%s,%s,%s,%s,1)""",
+            (id_materia,id_profesor,nombre,horario,aula,cupo))
+        id_grupo = cursor.lastrowid
+        cursor.execute("""INSERT INTO auditoria_operaciones
+            (id_usuario,usuario,rol,accion,detalles,ip_origen) VALUES (%s,%s,%s,%s,%s,%s)""",
+            (g.usuario["id_usuario"],g.usuario["correo"],g.usuario["rol"],"CREAR_GRUPO",
+             json_safe({"id_grupo":id_grupo}),ip_cliente()))
+        conexion.commit()
 
     return jsonify({
         "mensaje": "Grupo creado",
@@ -2805,139 +2733,7 @@ def coordinador_disponibles(id_alumno):
 @app.post("/api/coordinador/inscribir")
 @requiere_rol("coordinadora")
 def coordinador_inscribir():
-    data = json_body()
-
-    id_alumno = entero_positivo(
-        data.get("id_alumno")
-    )
-
-    id_grupo = entero_positivo(
-        data.get("id_grupo")
-    )
-
-    if not id_alumno or not id_grupo:
-        return error_json(
-            "Alumno y grupo obligatorios"
-        )
-
-    # La comprobación de cupo e inscripción se hace
-    # dentro de una transacción.
-    with db_cursor() as (conexion, cursor):
-        cursor.execute(
-            """
-            SELECT id_usuario
-            FROM usuarios
-            WHERE id_usuario = %s
-              AND id_carrera = %s
-              AND rol = 'alumno'
-              AND bloqueado = 0
-            """,
-            (
-                id_alumno,
-                carrera_coordinadora()
-            )
-        )
-
-        if not cursor.fetchone():
-            return error_json(
-                "Alumno no autorizado",
-                403
-            )
-
-        cursor.execute(
-            """
-            SELECT
-                g.id_grupo,
-                g.id_materia,
-                g.cupo
-            FROM grupos g
-                     JOIN materias m
-                          ON m.id_materia = g.id_materia
-            WHERE g.id_grupo = %s
-              AND m.id_carrera = %s
-              AND g.activo = 1
-                FOR UPDATE
-            """,
-            (
-                id_grupo,
-                carrera_coordinadora()
-            )
-        )
-
-        grupo = cursor.fetchone()
-
-        if not grupo:
-            return error_json(
-                "Grupo no autorizado",
-                403
-            )
-
-        cursor.execute(
-            """
-            SELECT COUNT(*) AS total
-            FROM kardex
-            WHERE id_grupo = %s
-              AND estatus = 'Cursando'
-            """,
-            (id_grupo,)
-        )
-
-        inscritos = cursor.fetchone()["total"]
-
-        if inscritos >= grupo["cupo"]:
-            return error_json(
-                "El grupo está lleno",
-                409
-            )
-
-        cursor.execute(
-            """
-            SELECT id_kardex
-            FROM kardex
-            WHERE id_alumno = %s
-              AND id_materia = %s
-              AND estatus IN ('Cursando', 'Aprobada')
-                LIMIT 1
-            """,
-            (
-                id_alumno,
-                grupo["id_materia"]
-            )
-        )
-
-        if cursor.fetchone():
-            return error_json(
-                "El alumno ya cursa o aprobó la materia",
-                409
-            )
-
-        cursor.execute(
-            """
-            INSERT INTO kardex (
-                id_alumno,
-                id_materia,
-                id_grupo,
-                estatus
-            )
-            VALUES (%s, %s, %s, 'Cursando')
-            """,
-            (
-                id_alumno,
-                grupo["id_materia"],
-                id_grupo
-            )
-        )
-
-        conexion.commit()
-
-    auditar(
-        "INSCRIBIR_ALUMNO",
-        f"Alumno {id_alumno}, grupo {id_grupo}"
-    )
-
-    return jsonify({
-        "mensaje": "Alumno inscrito correctamente"
-    }), 201
+    return error_json("Utiliza el portal académico para inscribir con motivo e historial", 410)
 
 
 # ========================================================
@@ -3022,126 +2818,7 @@ def profesor_alumnos(id_grupo):
 @app.post("/api/profesor/calificar")
 @requiere_rol("profesor")
 def profesor_calificar():
-    data = json_body()
-
-    id_kardex = entero_positivo(
-        data.get("id_kardex")
-    )
-
-    calificacion = data.get(
-        "calificacion"
-    )
-
-    if not id_kardex:
-        return error_json(
-            "Inscripción inválida"
-        )
-
-    if (
-            isinstance(calificacion, bool)
-            or not isinstance(calificacion, int)
-            or not 0 <= calificacion <= 100
-    ):
-        return error_json(
-            "La calificación debe ser un entero entre 0 y 100"
-        )
-
-    estatus = (
-        "Aprobada"
-        if calificacion >= CALIFICACION_APROBATORIA
-        else "Reprobada"
-    )
-
-    with db_cursor() as (conexion, cursor):
-        cursor.execute(
-            """
-            SELECT
-                k.id_kardex,
-                k.estatus
-            FROM kardex k
-                     JOIN grupos g
-                          ON g.id_grupo = k.id_grupo
-            WHERE k.id_kardex = %s
-              AND g.id_profesor = %s
-              AND g.activo = 1
-                FOR UPDATE
-            """,
-            (
-                id_kardex,
-                g.usuario["id_usuario"]
-            )
-        )
-
-        registro = cursor.fetchone()
-
-        if not registro:
-            return error_json(
-                "No puedes calificar esta inscripción",
-                403
-            )
-
-        if registro["estatus"] != "Cursando":
-            return error_json(
-                "La calificación ya está cerrada",
-                409
-            )
-
-        cursor.execute(
-            """
-            UPDATE kardex
-            SET calificacion = %s,
-                estatus = %s,
-                fecha_calificacion = UTC_TIMESTAMP()
-            WHERE id_kardex = %s
-              AND estatus = 'Cursando'
-            """,
-            (
-                calificacion,
-                estatus,
-                id_kardex
-            )
-        )
-
-        if cursor.rowcount != 1:
-            return error_json(
-                "No se pudo actualizar la calificación",
-                409
-            )
-
-        # Auditoría dentro de la misma transacción.
-        cursor.execute(
-            """
-            INSERT INTO auditoria_operaciones (
-                id_usuario,
-                usuario,
-                rol,
-                accion,
-                detalles,
-                ip_origen
-            )
-            VALUES (%s, %s, %s, %s, %s, %s)
-            """,
-            (
-                g.usuario["id_usuario"],
-                g.usuario["correo"],
-                "profesor",
-                "ASENTAR_CALIFICACION",
-                json_safe({
-                    "id_kardex": id_kardex,
-                    "calificacion": calificacion,
-                    "estatus": estatus
-                }),
-                ip_cliente()
-            )
-        )
-
-        conexion.commit()
-
-    return jsonify({
-        "mensaje": "Calificación asentada correctamente",
-        "calificacion": calificacion,
-        "estatus": estatus
-    })
+    return error_json("Utiliza la captura por unidades y el cierre de grupo", 410)
 
 
 # ========================================================
@@ -3176,12 +2853,12 @@ def soporte_enviar():
         "Otro"
     }
 
-    if not 3 <= len(nombre) <= 120:
+    if not 3 <= len(nombre) <= 100:
         return error_json(
             "Nombre inválido"
         )
 
-    if not validar_email(correo):
+    if not validar_email(correo) or len(correo) > 100:
         return error_json(
             "Correo inválido"
         )
@@ -3323,6 +3000,9 @@ def error_general(error):
 # ========================================================
 # 23. INICIO LOCAL
 # ========================================================
+
+from backend.academico import registrar as registrar_academico
+registrar_academico(app, sys.modules[__name__])
 
 if __name__ == "__main__":
     puerto = int(
