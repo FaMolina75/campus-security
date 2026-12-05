@@ -11,6 +11,7 @@ on:
   push:
     branches:
       - main
+      - fix/security-*
       - feature/portales-academicos-unidades
       - security/capa-1-antibots
 jobs:

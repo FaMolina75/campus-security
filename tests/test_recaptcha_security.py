@@ -93,6 +93,8 @@ class FrontendRecaptchaContractTests(unittest.TestCase):
 
     def test_frontend_submits_token_for_login_and_registration(self):
         frontend = (SOURCE.parent.parent / "frontend" / "index.html").read_text(encoding="utf-8")
+        self.assertIn('/assets/login.js', frontend)
+        frontend += (SOURCE.parent.parent / 'frontend' / 'assets' / 'login.js').read_text(encoding='utf-8')
         self.assertIn('tokenRecaptcha("login")', frontend)
         self.assertIn('tokenRecaptcha("registro")', frontend)
         self.assertIn('"/auth/registro-alumno"', frontend)
