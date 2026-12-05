@@ -79,6 +79,7 @@ from werkzeug.security import (
 )
 
 from werkzeug.middleware.proxy_fix import ProxyFix
+from werkzeug.exceptions import HTTPException, RequestEntityTooLarge
 
 
 # ========================================================
@@ -789,76 +790,45 @@ def cookie_sesion(response, token):
 # 9. AUDITORÍA
 # ========================================================
 
-def auditar(
-        accion,
-        detalles="",
-        usuario=None
-):
-    try:
-        if usuario is None:
-            usuario = getattr(
-                g,
-                "usuario",
-                None
-            )
-
-        ejecutar(
-            """
-            INSERT INTO auditoria_operaciones (
-                id_usuario,
-                usuario,
-                rol,
-                accion,
-                detalles,
-                ip_origen
-            )
-            VALUES (%s, %s, %s, %s, %s, %s)
-            """,
-            (
-                usuario.get("id_usuario") if usuario else None,
-                usuario.get("correo") if usuario else "sistema",
-                usuario.get("rol") if usuario else "sistema",
-                accion,
-                str(detalles)[:3000],
-                ip_cliente()
-            )
-        )
-
-    except Exception:
-        logger.exception(
-            "No se pudo registrar auditoría"
-        )
+def auditar(accion, detalles="", usuario=None, cursor=None):
+    if usuario is None:
+        usuario = getattr(g, "usuario", None)
+    sql = """INSERT INTO auditoria_operaciones
+        (id_usuario,usuario,rol,accion,detalles,ip_origen)
+        VALUES (%s,%s,%s,%s,%s,%s)"""
+    valores = (
+        usuario.get("id_usuario") if usuario else None,
+        usuario.get("correo") if usuario else "sistema",
+        usuario.get("rol") if usuario else "sistema",
+        accion, str(detalles)[:3000], ip_cliente()
+    )
+    if cursor is not None:
+        cursor.execute(sql, valores)
+    else:
+        # Si falla, la llamada no puede anunciar éxito sin trazabilidad.
+        ejecutar(sql, valores)
 
 
-def registrar_acceso(correo, exitoso, motivo):
-    try:
-        ejecutar(
-            """
-            INSERT INTO seguridad_accesos (
-                correo_intentado,
-                ip_origen,
-                exitoso,
-                motivo,
-                user_agent
-            )
-            VALUES (%s, %s, %s, %s, %s)
-            """,
-            (
-                correo,
-                ip_cliente(),
-                int(exitoso),
-                motivo,
-                request.headers.get(
-                    "User-Agent",
-                    ""
-                )[:255]
-            )
-        )
+def ejecutar_auditado(sql, parametros=(), *, accion, detalles="", usuario=None):
+    with db_cursor() as (conexion, cursor):
+        cursor.execute(sql, parametros)
+        resultado = (cursor.rowcount, cursor.lastrowid)
+        detalle = detalles(resultado[1]) if callable(detalles) else detalles
+        auditar(accion, detalle, usuario, cursor=cursor)
+        conexion.commit()
+        return resultado
 
-    except Exception:
-        logger.exception(
-            "Error registrando acceso"
-        )
+
+def registrar_acceso(correo, exitoso, motivo, cursor=None):
+    sql = """INSERT INTO seguridad_accesos
+        (correo_intentado,ip_origen,exitoso,motivo,user_agent)
+        VALUES (%s,%s,%s,%s,%s)"""
+    valores = (correo, ip_cliente(), int(exitoso), motivo,
+               request.headers.get("User-Agent", "")[:255])
+    if cursor is not None:
+        cursor.execute(sql, valores)
+    else:
+        ejecutar(sql, valores)
 
 
 # ========================================================
@@ -935,7 +905,7 @@ def health():
     return jsonify({
         "status": "ok",
         "service": "SecurityCampus",
-        "version": "2.1-academico"
+        "version": "2.2-security"
     })
 
 
@@ -1032,16 +1002,17 @@ def registro_alumno():
     matricula = "SC" + utc_now().strftime("%y%m%d") + secrets.token_hex(4).upper()
     password_hash = generate_password_hash(password, method="scrypt")
     try:
-        _, id_usuario = ejecutar(
+        _, id_usuario = ejecutar_auditado(
             """INSERT INTO usuarios
                (matricula, nombre, correo, password, rol, id_carrera,
                 semestre_actual, bloqueado, correo_verificado)
                VALUES (%s, %s, %s, %s, 'alumno', %s, 1, 0, 0)""",
-            (matricula, nombre, correo, password_hash, id_carrera)
-        )
+            (matricula, nombre, correo, password_hash, id_carrera),
+        accion="REGISTRO_ALUMNO", detalles=lambda _id: f'Alumno {_id}'
+    )
     except mysql.connector.IntegrityError:
         return error_json("No se pudo registrar: correo o matrícula duplicada", 409)
-    auditar("REGISTRO_ALUMNO", f"Alumno {id_usuario}")
+    
     return jsonify({
         "mensaje": "Cuenta creada. Solicita el código para verificar tu correo.",
         "matricula": matricula,
@@ -1061,164 +1032,89 @@ def login():
     bloqueo_bot = rechazar_honeypot(data, "login")
     if bloqueo_bot is not None:
         return bloqueo_bot
-
-    correo = normalizar_email(
-        data.get("correo")
-    )
-
+    correo = normalizar_email(data.get("correo"))
     password = data.get("password")
-
-    recaptcha_token = data.get("recaptcha_token")
-
-    if (
-            not validar_email(correo)
-            or not isinstance(password, str)
-            or len(password) > 128
-    ):
-        return error_json(
-            "Credenciales inválidas",
-            400
-        )
-
-    ip_bloqueada = consultar_uno(
-        """
-        SELECT id_bloqueo
-        FROM ips_bloqueadas
-        WHERE ip = %s
-          AND activo = 1
-          AND (
-            fecha_expiracion IS NULL
-                OR fecha_expiracion > UTC_TIMESTAMP()
-            )
-            LIMIT 1
-        """,
-        (ip_cliente(),)
-    )
-
+    if not validar_email(correo) or len(correo) > 100 or not isinstance(password, str) or len(password) > 128:
+        return error_json("Credenciales inválidas", 400)
+    ip_bloqueada = consultar_uno("""SELECT id_bloqueo FROM ips_bloqueadas
+        WHERE ip=%s AND activo=1
+        AND (fecha_expiracion IS NULL OR fecha_expiracion>UTC_TIMESTAMP()) LIMIT 1""", (ip_cliente(),))
     if ip_bloqueada:
-        return error_json(
-            "Acceso bloqueado",
-            403
-        )
-
-    if not verificar_recaptcha(recaptcha_token):
+        return error_json("Acceso bloqueado", 403)
+    if not verificar_recaptcha(data.get("recaptcha_token")):
         registrar_acceso(correo, False, "RECAPTCHA_INVALIDO")
         return error_json("Verificación Google reCAPTCHA inválida", 403)
 
-    usuario = consultar_uno(
-        """
-        SELECT u.*, COALESCE(cc.cambio_obligatorio,0) AS cambio_obligatorio, cc.temporal_expira
-        FROM usuarios u LEFT JOIN credenciales_control cc ON cc.id_usuario=u.id_usuario
-        WHERE u.correo = %s LIMIT 1
-        """,
-        (correo,)
-    )
-
-    password_hash = (
-        usuario.get("password")
-        if usuario
-        else None
-    )
-
-    password_correcta = False
-
-    if (
-            isinstance(password_hash, str)
-            and password_hash.startswith(
-        ("scrypt:", "pbkdf2:")
-    )
-    ):
-        password_correcta = check_password_hash(
-            password_hash,
-            password
-        )
-
-    if not usuario or not password_correcta:
-        registrar_acceso(
-            correo,
-            False,
-            "CREDENCIALES_INVALIDAS"
-        )
-
-        return error_json(
-            "Credenciales inválidas",
-            401
-        )
-
-    if usuario.get("bloqueado"):
-        registrar_acceso(
-            correo,
-            False,
-            "CUENTA_BLOQUEADA"
-        )
-
-        return error_json(
-            "Cuenta bloqueada",
-            403
-        )
-
-    if not usuario.get("correo_verificado"):
-        registrar_acceso(
-            correo,
-            False,
-            "CORREO_NO_VERIFICADO"
-        )
-
-        return error_json(
-            "Debes verificar tu correo institucional",
-            403
-        )
-
-    if (usuario.get("cambio_obligatorio") and usuario.get("temporal_expira")
-            and db_now() >= usuario["temporal_expira"]):
-        return error_json("La contraseña temporal expiró. Contacta al administrador.", 403)
-
-    if usuario.get("rol") not in ROLES:
-        return error_json(
-            "Rol no autorizado",
-            403
-        )
-
-    # Revoca la sesión anterior del navegador,
-    # si existía.
-    token_anterior = request.cookies.get(
-        SESSION_COOKIE
-    )
-
-    if token_anterior:
-        revocar_token(token_anterior)
-
-    token = crear_sesion(usuario)
-
-    # Rotación del contexto CSRF.
+    # La fila del usuario serializa intentos entre procesos e IP diferentes.
+    # Solo contraseñas incorrectas con reCAPTCHA válido cuentan para el bloqueo.
+    with db_cursor() as (conexion, cursor):
+        cursor.execute("""SELECT u.*, COALESCE(cc.cambio_obligatorio,0) AS cambio_obligatorio,
+            cc.temporal_expira FROM usuarios u
+            LEFT JOIN credenciales_control cc ON cc.id_usuario=u.id_usuario
+            WHERE u.correo=%s LIMIT 1 FOR UPDATE""", (correo,))
+        usuario = cursor.fetchone()
+        if not usuario:
+            registrar_acceso(correo, False, "CREDENCIALES_INVALIDAS", cursor=cursor)
+            conexion.commit()
+            return error_json("Credenciales inválidas", 401)
+        if usuario.get("bloqueado"):
+            registrar_acceso(correo, False, "CUENTA_BLOQUEADA", cursor=cursor)
+            conexion.commit()
+            return error_json("Cuenta bloqueada. Solicita al administrador que la desbloquee.", 403)
+        password_hash = usuario.get("password")
+        correcta = (isinstance(password_hash, str)
+                    and password_hash.startswith(("scrypt:", "pbkdf2:"))
+                    and check_password_hash(password_hash, password))
+        if not correcta:
+            intentos = min(3, int(usuario.get("intentos_fallidos") or 0) + 1)
+            bloqueada = intentos >= 3
+            cursor.execute("""UPDATE usuarios SET intentos_fallidos=%s,bloqueado=%s,
+                bloqueo_hasta=NULL WHERE id_usuario=%s""",
+                (intentos, int(bloqueada), usuario["id_usuario"]))
+            registrar_acceso(correo, False,
+                            "BLOQUEO_TRES_FALLOS" if bloqueada else "CREDENCIALES_INVALIDAS", cursor=cursor)
+            if bloqueada:
+                cursor.execute("""UPDATE sesiones_usuario SET revocada=1,fecha_revocacion=UTC_TIMESTAMP()
+                    WHERE id_usuario=%s AND revocada=0""", (usuario["id_usuario"],))
+                auditar("BLOQUEO_TRES_FALLOS", json_safe({"id_usuario":usuario["id_usuario"],"intentos":3}),
+                        usuario={"correo":"sistema","rol":"sistema"}, cursor=cursor)
+            conexion.commit()
+            if bloqueada:
+                return error_json("Cuenta bloqueada tras tres contraseñas incorrectas. Solicita el desbloqueo al administrador.", 403)
+            return error_json("Credenciales inválidas", 401)
+        if not usuario.get("correo_verificado"):
+            registrar_acceso(correo, False, "CORREO_NO_VERIFICADO", cursor=cursor)
+            conexion.commit()
+            return error_json("Debes verificar tu correo institucional", 403)
+        if (usuario.get("cambio_obligatorio") and usuario.get("temporal_expira")
+                and db_now() >= usuario["temporal_expira"]):
+            registrar_acceso(correo, False, "PASSWORD_TEMPORAL_EXPIRADA", cursor=cursor)
+            conexion.commit()
+            return error_json("La contraseña temporal expiró. Contacta al administrador.", 403)
+        if usuario.get("rol") not in ROLES:
+            registrar_acceso(correo, False, "ROL_INVALIDO", cursor=cursor)
+            conexion.commit()
+            return error_json("Rol no autorizado", 403)
+        anterior = request.cookies.get(SESSION_COOKIE)
+        if anterior:
+            cursor.execute("""UPDATE sesiones_usuario SET revocada=1,fecha_revocacion=UTC_TIMESTAMP()
+                WHERE token_hash=%s""", (sha256(anterior),))
+        ahora = db_now()
+        token = secrets.token_urlsafe(48)
+        cursor.execute("""INSERT INTO sesiones_usuario
+            (id_usuario,token_hash,ip_origen,user_agent,fecha_creacion,ultima_actividad,fecha_expiracion,revocada)
+            VALUES (%s,%s,%s,%s,%s,%s,%s,0)""",
+            (usuario["id_usuario"], sha256(token), ip_cliente(), request.headers.get("User-Agent", "")[:255],
+             ahora, ahora, ahora + timedelta(hours=SESSION_ABSOLUTE_HOURS)))
+        cursor.execute("""UPDATE usuarios SET intentos_fallidos=0,bloqueo_hasta=NULL,
+            fecha_ultimo_acceso=UTC_TIMESTAMP() WHERE id_usuario=%s""", (usuario["id_usuario"],))
+        registrar_acceso(correo, True, "LOGIN_CORRECTO", cursor=cursor)
+        auditar("LOGIN", "Inicio de sesión correcto", usuario=usuario, cursor=cursor)
+        conexion.commit()
     session.clear()
     session["csrf_token"] = secrets.token_urlsafe(32)
-
-    registrar_acceso(
-        correo,
-        True,
-        "LOGIN_CORRECTO"
-    )
-
-    auditar(
-        "LOGIN",
-        "Inicio de sesión correcto",
-        usuario
-    )
-
-    response = make_response(
-        jsonify({
-            "mensaje": "Bienvenido",
-            "usuario": usuario_publico(usuario)
-        }),
-        200
-    )
-
-    return cookie_sesion(
-        response,
-        token
-    )
-
+    response = make_response(jsonify(mensaje="Bienvenido", usuario=usuario_publico(usuario)), 200)
+    return cookie_sesion(response, token)
 
 # ========================================================
 # 14. USUARIO AUTENTICADO
@@ -1245,7 +1141,13 @@ def logout():
     )
 
     if token:
-        revocar_token(token)
+        with db_cursor() as (conexion, cursor):
+            cursor.execute("SELECT id_usuario FROM sesiones_usuario WHERE token_hash=%s AND revocada=0 FOR UPDATE", (sha256(token),))
+            registro = cursor.fetchone()
+            if registro:
+                cursor.execute("UPDATE sesiones_usuario SET revocada=1,fecha_revocacion=UTC_TIMESTAMP() WHERE token_hash=%s", (sha256(token),))
+                auditar("LOGOUT", json_safe({"id_usuario":registro["id_usuario"]}), cursor=cursor)
+            conexion.commit()
 
     session.clear()
 
@@ -1329,37 +1231,41 @@ def recuperar_solicitar():
         hashlib.sha256
     ).hexdigest()
 
-    ejecutar(
-        """
-        UPDATE tokens_recuperacion
-        SET usado = 1
-        WHERE id_usuario = %s
-          AND usado = 0
-        """,
-        (usuario["id_usuario"],)
-    )
-
-    ejecutar(
-        """
-        INSERT INTO tokens_recuperacion (
-            id_usuario,
-            token_hash,
-            intentos,
-            usado,
-            fecha_creacion,
-            fecha_expiracion
-        )
-        VALUES (
-                   %s, %s, 0, 0,
-                   UTC_TIMESTAMP(),
-                   DATE_ADD(UTC_TIMESTAMP(), INTERVAL 15 MINUTE)
-               )
-        """,
-        (
-            usuario["id_usuario"],
-            codigo_hash
-        )
-    )
+    with db_cursor() as (conexion, cursor):
+        cursor.execute("SELECT id_usuario FROM usuarios WHERE id_usuario=%s FOR UPDATE", (usuario["id_usuario"],))
+        cursor.fetchone()
+        cursor.execute(
+                """
+                UPDATE tokens_recuperacion
+                SET usado = 1
+                WHERE id_usuario = %s
+                  AND usado = 0
+                """,
+                (usuario["id_usuario"],)
+            )
+        cursor.execute(
+                """
+                INSERT INTO tokens_recuperacion (
+                    id_usuario,
+                    token_hash,
+                    intentos,
+                    usado,
+                    fecha_creacion,
+                    fecha_expiracion
+                )
+                VALUES (
+                           %s, %s, 0, 0,
+                           UTC_TIMESTAMP(),
+                           DATE_ADD(UTC_TIMESTAMP(), INTERVAL 15 MINUTE)
+                       )
+                """,
+                (
+                    usuario["id_usuario"],
+                    codigo_hash
+                )
+            )
+        auditar("SOLICITAR_RECUPERACION", json_safe({"id_usuario":usuario["id_usuario"]}), cursor=cursor)
+        conexion.commit()
 
     nombre_seguro = html.escape(
         usuario["nombre"] or "Usuario"
@@ -1547,12 +1453,9 @@ def recuperar_cambiar():
         )
 
         cursor.execute("UPDATE credenciales_control SET cambio_obligatorio=0,temporal_expira=NULL WHERE id_usuario=%s", (usuario["id_usuario"],))
+        cursor.execute("UPDATE usuarios SET intentos_fallidos=0 WHERE id_usuario=%s", (usuario["id_usuario"],))
+        auditar("PASSWORD_RESET", json_safe({"id_usuario":usuario["id_usuario"]}), cursor=cursor)
         conexion.commit()
-
-    auditar(
-        "PASSWORD_RESET",
-        "Restablecimiento de contraseña"
-    )
 
     return jsonify({
         "mensaje": "Contraseña actualizada correctamente"
@@ -1617,6 +1520,7 @@ def verificacion_solicitar():
                        DATE_ADD(UTC_TIMESTAMP(), INTERVAL 15 MINUTE))""",
             (id_usuario, codigo_hash)
         )
+        auditar("SOLICITAR_VERIFICACION", json_safe({"id_usuario":id_usuario}), cursor=cursor)
         conexion.commit()
 
     nombre = html.escape(usuario["nombre"] or "Usuario")
@@ -1692,7 +1596,7 @@ def verificacion_confirmar():
             return error_json(error)
 
         cursor.execute(
-            """UPDATE usuarios SET correo_verificado = 1
+            """UPDATE usuarios SET correo_verificado = 1, fecha_verificacion=UTC_TIMESTAMP()
                WHERE id_usuario = %s AND bloqueado = 0
                  AND correo_verificado = 0""",
             (id_usuario,)
@@ -1700,9 +1604,8 @@ def verificacion_confirmar():
         if cursor.rowcount != 1:
             conexion.rollback()
             return error_json(error)
+        auditar("CORREO_VERIFICADO", json_safe({"id_usuario":id_usuario}), cursor=cursor)
         conexion.commit()
-
-    auditar("CORREO_VERIFICADO", f"Verificación de correo usuario {id_usuario}")
     return jsonify({"mensaje": "Correo verificado correctamente. Ya puedes iniciar sesión."})
 
 
@@ -1793,7 +1696,7 @@ def admin_crear_usuario():
     )
 
     try:
-        _, id_usuario = ejecutar(
+        _, id_usuario = ejecutar_auditado(
             """
             INSERT INTO usuarios (
                 matricula,
@@ -1819,8 +1722,9 @@ def admin_crear_usuario():
                 rol,
                 id_carrera,
                 1 if rol == "alumno" else 0
-            )
-        )
+            ),
+        accion="CREAR_USUARIO", detalles=lambda _id: f'Usuario {_id}, rol {rol}'
+    )
 
     except mysql.connector.IntegrityError:
         return error_json(
@@ -1828,10 +1732,7 @@ def admin_crear_usuario():
             409
         )
 
-    auditar(
-        "CREAR_USUARIO",
-        f"Usuario {id_usuario}, rol {rol}"
-    )
+    
 
     return jsonify({
         "mensaje": (
@@ -1857,7 +1758,9 @@ def admin_bloquear_usuario(id_usuario):
         if not usuario:
             return error_json("Usuario no encontrado", 404)
         nuevo = not usuario["bloqueado"]
-        cursor.execute("UPDATE usuarios SET bloqueado=%s WHERE id_usuario=%s", (nuevo, id_usuario))
+        cursor.execute("""UPDATE usuarios SET bloqueado=%s,
+            intentos_fallidos=CASE WHEN %s=0 THEN 0 ELSE intentos_fallidos END,
+            bloqueo_hasta=NULL WHERE id_usuario=%s""", (nuevo, nuevo, id_usuario))
         cursor.execute("UPDATE sesiones_usuario SET revocada=1,fecha_revocacion=UTC_TIMESTAMP() WHERE id_usuario=%s", (id_usuario,))
         cursor.execute("""INSERT INTO auditoria_operaciones
             (id_usuario,usuario,rol,accion,detalles,ip_origen) VALUES (%s,%s,%s,%s,%s,%s)""",
@@ -1917,7 +1820,7 @@ def admin_crear_carrera():
             "Datos de carrera inválidos"
         )
 
-    _, id_carrera = ejecutar(
+    _, id_carrera = ejecutar_auditado(
         """
         INSERT INTO carreras (
             clave,
@@ -1932,13 +1835,11 @@ def admin_crear_carrera():
             nombre,
             semestres,
             creditos
-        )
+        ),
+        accion="CREAR_CARRERA", detalles=lambda _id: f'Carrera {_id}'
     )
 
-    auditar(
-        "CREAR_CARRERA",
-        f"Carrera {id_carrera}"
-    )
+    
 
     return jsonify({
         "mensaje": "Carrera creada",
@@ -2009,7 +1910,7 @@ def admin_crear_materia():
             + secrets.token_hex(4).upper()
     )
 
-    _, id_materia = ejecutar(
+    _, id_materia = ejecutar_auditado(
         """
         INSERT INTO materias (
             id_carrera,
@@ -2028,13 +1929,11 @@ def admin_crear_materia():
             semestre,
             creditos,
             tipo
-        )
+        ),
+        accion="CREAR_MATERIA", detalles=lambda _id: f'Materia {_id}'
     )
 
-    auditar(
-        "CREAR_MATERIA",
-        f"Materia {id_materia}"
-    )
+    
 
     return jsonify({
         "mensaje": "Materia creada",
@@ -2243,7 +2142,7 @@ def admin_ban_ip():
             "Dirección IP inválida"
         )
 
-    ejecutar(
+    ejecutar_auditado(
         """
         INSERT INTO ips_bloqueadas (
             ip,
@@ -2254,6 +2153,7 @@ def admin_ban_ip():
         VALUES (%s, %s, %s, 1)
             ON DUPLICATE KEY UPDATE
                                  activo = 1,
+                                 fecha_expiracion = NULL,
                                  motivo = VALUES(motivo),
                                  bloqueada_por = VALUES(bloqueada_por)
         """,
@@ -2261,13 +2161,11 @@ def admin_ban_ip():
             ip,
             "Bloqueo administrativo",
             g.usuario["id_usuario"]
-        )
+        ),
+        accion="BAN_IP", detalles=ip
     )
 
-    auditar(
-        "BAN_IP",
-        ip
-    )
+    
 
     return jsonify({
         "mensaje": "IP bloqueada"
@@ -2340,7 +2238,7 @@ def alumno_actualizar_perfil():
             "Dirección inválida"
         )
 
-    ejecutar(
+    ejecutar_auditado(
         """
         UPDATE usuarios
         SET curp = %s,
@@ -2354,13 +2252,11 @@ def alumno_actualizar_perfil():
             telefono,
             direccion,
             g.usuario["id_usuario"]
-        )
+        ),
+        accion="ACTUALIZAR_PERFIL", detalles="Actualización de expediente"
     )
 
-    auditar(
-        "ACTUALIZAR_PERFIL",
-        "Actualización de expediente"
-    )
+    
 
     return jsonify({
         "mensaje": "Expediente actualizado"
@@ -2873,7 +2769,7 @@ def soporte_enviar():
             "Descripción inválida"
         )
 
-    _, id_ticket = ejecutar(
+    _, id_ticket = ejecutar_auditado(
         """
         INSERT INTO tickets_soporte (
             nombre,
@@ -2889,7 +2785,8 @@ def soporte_enviar():
             correo,
             asunto,
             mensaje
-        )
+        ),
+        accion="TICKET_SOPORTE_CREADO", detalles=lambda _id: json_safe({'id_ticket': _id})
     )
 
     contenido = f"""
@@ -2923,7 +2820,7 @@ def soporte_enviar():
             )
 
     # Registrar el identificador del ticket, nunca el contenido enviado.
-    auditar("TICKET_SOPORTE_CREADO", json_safe({"id_ticket": id_ticket}))
+    
 
     return jsonify({
         "mensaje": "Ticket registrado correctamente",
@@ -2968,8 +2865,18 @@ def error_429(error):
     # No inventar tiempos de espera cuando el backend no los conoce.
     retry_after = getattr(error, "retry_after", None)
     if retry_after is not None:
-        response.headers["Retry-After"] = str(retry_after)
+        response[0].headers["Retry-After"] = str(retry_after)
     return response
+
+
+@app.errorhandler(RequestEntityTooLarge)
+def error_tamano(_):
+    return error_json("La solicitud supera el límite de 1 MB", 413)
+
+
+@app.errorhandler(HTTPException)
+def error_http(error):
+    return error_json("Solicitud no válida", error.code or 400)
 
 
 @app.errorhandler(mysql.connector.Error)

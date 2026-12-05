@@ -370,7 +370,7 @@ def registrar(app, core):
         except ValueError: return error('Página inválida')
         if len(buscar)>100 or not 1<=pagina<=10000: return error('Consulta inválida')
         filas=core.consultar_todos("""SELECT id_usuario,matricula,nombre,correo,rol,bloqueado,
-            correo_verificado FROM usuarios WHERE LOCATE(%s,nombre)>0 OR LOCATE(%s,correo)>0
+            correo_verificado,intentos_fallidos FROM usuarios WHERE LOCATE(%s,nombre)>0 OR LOCATE(%s,correo)>0
             OR LOCATE(%s,rol)>0 OR LOCATE(%s,matricula)>0
             ORDER BY nombre,id_usuario LIMIT 51 OFFSET %s""",(buscar,buscar,buscar,buscar,(pagina-1)*50))
         return jsonify(usuarios=filas[:50],pagina=pagina,hay_mas=len(filas)>50)
@@ -389,7 +389,7 @@ def registrar(app, core):
             if not admin or not check_password_hash(admin['password'],actual): return error('Confirmación de administrador incorrecta',403)
             cursor.execute('SELECT id_usuario FROM usuarios WHERE id_usuario=%s FOR UPDATE',(uid,))
             if not cursor.fetchone(): return error('Usuario no encontrado',404)
-            cursor.execute('UPDATE usuarios SET password=%s WHERE id_usuario=%s',(nuevo_hash,uid))
+            cursor.execute('UPDATE usuarios SET password=%s,intentos_fallidos=0 WHERE id_usuario=%s',(nuevo_hash,uid))
             cursor.execute('''INSERT INTO credenciales_control(id_usuario,cambio_obligatorio,temporal_expira)
                 VALUES (%s,1,DATE_ADD(UTC_TIMESTAMP(),INTERVAL 24 HOUR))
                 ON DUPLICATE KEY UPDATE cambio_obligatorio=1,temporal_expira=VALUES(temporal_expira)''',(uid,))
@@ -410,7 +410,7 @@ def registrar(app, core):
             cursor.execute('SELECT password FROM usuarios WHERE id_usuario=%s FOR UPDATE',(uid,))
             usuario=cursor.fetchone()
             if not usuario or not check_password_hash(usuario['password'],actual): return error('Contraseña actual incorrecta',403)
-            cursor.execute('UPDATE usuarios SET password=%s WHERE id_usuario=%s',(nuevo_hash,uid))
+            cursor.execute('UPDATE usuarios SET password=%s,intentos_fallidos=0 WHERE id_usuario=%s',(nuevo_hash,uid))
             cursor.execute('UPDATE credenciales_control SET cambio_obligatorio=0,temporal_expira=NULL WHERE id_usuario=%s',(uid,))
             cursor.execute('UPDATE sesiones_usuario SET revocada=1,fecha_revocacion=UTC_TIMESTAMP() WHERE id_usuario=%s',(uid,))
             cursor.execute('UPDATE tokens_recuperacion SET usado=1 WHERE id_usuario=%s',(uid,))

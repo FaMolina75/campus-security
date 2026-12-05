@@ -1,0 +1,250 @@
+
+        :root {
+            --primary-color: #0f172a;
+            --accent-color: #2563eb;
+            --bg-color: #f8fafc;
+            --border-color: #e2e8f0;
+        }
+
+        * {
+            box-sizing: border-box;
+        }
+
+        body {
+            background-color: var(--bg-color);
+            font-family: "Segoe UI", system-ui, sans-serif;
+            margin: 0;
+            min-height: 100vh;
+        }
+
+        /* =====================================
+           DISEÑO DIVIDIDO
+        ===================================== */
+
+        .split-left {
+            background:
+                    url("https://images.unsplash.com/photo-1541339907198-e08756dedf3f?auto=format&fit=crop&w=1920&q=80")
+                    center / cover no-repeat;
+
+            position: relative;
+            min-height: 100vh;
+        }
+
+        .split-left::before {
+            content: "";
+            position: absolute;
+            inset: 0;
+
+            background: linear-gradient(
+                    135deg,
+                    rgba(15, 23, 42, 0.92) 0%,
+                    rgba(37, 99, 235, 0.76) 100%
+            );
+        }
+
+        .brand-showcase {
+            position: relative;
+            z-index: 1;
+            color: white;
+            text-align: center;
+            padding: 40px;
+        }
+
+        .brand-showcase h1 {
+            font-size: clamp(2.5rem, 4vw, 3.5rem);
+            font-weight: 900;
+            letter-spacing: 2px;
+        }
+
+        .brand-showcase h1 span {
+            color: #60a5fa;
+        }
+
+        .feature-icon {
+            font-size: 2rem;
+            margin-bottom: 10px;
+        }
+
+        .split-right {
+            min-height: 100vh;
+            display: flex;
+            align-items: center;
+            justify-content: center;
+            background: white;
+            padding: 30px 15px;
+        }
+
+        /* =====================================
+           LOGIN
+        ===================================== */
+
+        .login-card {
+            width: 100%;
+            max-width: 420px;
+            padding: 30px 15px;
+        }
+
+        .mobile-brand {
+            display: none;
+            font-size: 2rem;
+            font-weight: 800;
+            text-align: center;
+            margin-bottom: 30px;
+            color: var(--primary-color);
+        }
+
+        .mobile-brand span {
+            color: var(--accent-color);
+        }
+
+        .form-control,
+        .form-select {
+            padding: 12px 15px;
+            background-color: #f1f5f9;
+            border: 1px solid var(--border-color);
+            border-radius: 8px;
+        }
+
+        .form-control:focus,
+        .form-select:focus {
+            border-color: var(--accent-color);
+            box-shadow: 0 0 0 0.2rem rgba(37, 99, 235, 0.1);
+            background-color: white;
+        }
+
+        .input-group-text {
+            background: #f1f5f9;
+            border-color: var(--border-color);
+        }
+
+        .btn-login {
+            background-color: var(--primary-color);
+            color: white;
+            padding: 14px;
+            font-weight: 700;
+            border-radius: 8px;
+            border: none;
+            width: 100%;
+            margin-top: 20px;
+            transition: 0.3s;
+        }
+
+        .btn-login:hover {
+            background-color: var(--accent-color);
+            color: white;
+        }
+
+        .btn-login:disabled {
+            opacity: 0.65;
+            cursor: not-allowed;
+        }
+
+        /* =====================================
+           CAPTCHA
+        ===================================== */
+
+        .captcha-box {
+            background: #e2e8f0;
+            padding: 15px;
+            border-radius: 8px;
+            text-align: center;
+            font-size: 1.5rem;
+            letter-spacing: 6px;
+            font-family: monospace;
+            font-weight: 800;
+            text-decoration: line-through;
+            user-select: none;
+            color: #475569;
+            min-height: 66px;
+            display: flex;
+            align-items: center;
+            justify-content: center;
+        }
+
+        .captcha-box.error {
+            color: #dc2626;
+            letter-spacing: 1px;
+            font-size: 0.95rem;
+            text-decoration: none;
+        }
+
+        .btn-refresh {
+            background: none;
+            border: none;
+            color: #64748b;
+            cursor: pointer;
+            transition: 0.2s;
+        }
+
+        .btn-refresh:hover {
+            color: var(--accent-color);
+        }
+
+        /* =====================================
+           FOOTER
+        ===================================== */
+
+        .footer-links {
+            text-align: center;
+            margin-top: 30px;
+            font-size: 0.9rem;
+        }
+
+        .footer-links a {
+            color: #475569;
+            text-decoration: none;
+            font-weight: 600;
+            transition: 0.2s;
+        }
+
+        .footer-links a:hover {
+            color: var(--accent-color);
+        }
+
+        .security-note {
+            background: #eff6ff;
+            border: 1px solid #bfdbfe;
+            color: #1e40af;
+            border-radius: 10px;
+            padding: 12px;
+            font-size: 12px;
+            text-align: center;
+            margin-top: 25px;
+        }
+
+        .password-hint {
+            font-size: 12px;
+            color: #64748b;
+        }
+
+        .modal-content {
+            border-radius: 14px;
+            overflow: hidden;
+        }
+
+        /* =====================================
+           RESPONSIVE
+        ===================================== */
+
+        @media (max-width: 768px) {
+            .split-left {
+                display: none !important;
+            }
+
+            .mobile-brand {
+                display: block;
+            }
+
+            .split-right {
+                min-height: 100vh;
+                padding: 20px 15px;
+            }
+
+            .login-card {
+                padding: 20px 5px;
+            }
+        }
+    
+.login-inline-1{background-color: var(--primary-color);}
+
+.login-inline-2{background-color: var(--accent-color);}

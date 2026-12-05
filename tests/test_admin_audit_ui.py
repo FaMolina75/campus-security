@@ -5,6 +5,9 @@ import unittest
 HTML = (Path(__file__).resolve().parents[1] / "frontend" / "dashboards" / "admin" / "index.html").read_text(encoding="utf-8")
 
 
+HTML += (Path(__file__).resolve().parents[1] / "frontend" / "assets" / "admin.js").read_text(encoding="utf-8")
+
+
 class AdminAuditUiTests(unittest.TestCase):
     def test_filter_controls_exist(self):
         for name in ("auditoriaOpsDesde", "auditoriaOpsHasta", "auditoriaOpsAccion", "auditoriaOpsAplicar"):
