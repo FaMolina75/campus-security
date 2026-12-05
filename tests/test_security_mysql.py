@@ -43,6 +43,15 @@ class SecurityMysqlTests(unittest.TestCase):
         self.assertEqual(self.client.get('/api/auth/me').status_code,401)
         events=self.query("SELECT accion FROM auditoria_operaciones WHERE accion='BLOQUEO_TRES_FALLOS'")
         self.assertEqual(len(events),1)
+    def test_sql_payload_is_data_not_a_login_or_database_change(self):
+        before = self.query('SELECT COUNT(*) AS n FROM usuarios')[0]['n']
+        # reCAPTCHA está simulado solo en este proceso aislado; MySQL es real.
+        r = self.login(password="' OR '1'='1", email="nobody'OR'1'='1@example.com")
+        self.assertEqual(r.status_code, 401, r.json)
+        self.assertEqual(self.client.get('/api/auth/me').status_code, 401)
+        self.assertEqual(self.query('SELECT COUNT(*) AS n FROM usuarios')[0]['n'], before)
+        self.assertEqual(self.query('SELECT id_sesion FROM sesiones_usuario'), [])
+
     def test_success_resets_only_consecutive_failures(self):
         self.login();self.login();self.assertEqual(self.user()['intentos_fallidos'],2)
         self.assertEqual(self.login('Synthetic-test-password-2026').status_code,200)

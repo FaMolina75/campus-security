@@ -209,3 +209,7 @@ El bloqueo y los fallos de auditoría se probaron en MySQL de pruebas; no se blo
 - [Verificación de la capa antibots](docs/QA_CAPA1_ANTIBOTS.md).
 
 Los documentos de capas anteriores conservan el contexto de sus versiones; para bloqueo y CSP prevalece la descripción de seguridad 2.2.
+
+## Demostración de seguridad
+
+Ejecutar `python3 tools/demo_seguridad.py --base-url https://campus-security-frontend-topaz.vercel.app` para generar un informe HTML/JSON de controles HTTP con pocas solicitudes, sin credenciales. Ver el [guion y las pruebas aisladas de bloqueo, inyección y transacciones](docs/DEMOSTRACION_SEGURIDAD.md). Las pruebas SQL usan MySQL descartable; el chequeo público no conecta directamente a TiDB.
